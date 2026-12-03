@@ -71,6 +71,11 @@ grant blob data access.
 - Favorites are saved per storage account in `$XDG_DATA_HOME/blobrs/favorites.json`
   (defaulting to `~/.local/share/blobrs/favorites.json`). Finish searching
   with Enter before pressing `f` to toggle a favorite.
+- Favorites appear above other containers, most recently used first. The same
+  `favorites.json` records when each favorite was last opened (or favorited), so
+  the order is kept between sessions. Other containers stay alphabetical and their
+  use is not recorded. Older favorites files are upgraded on the next change;
+  earlier Blobrs versions cannot read the upgraded file.
 - Press `,` in the container list or file browser to open settings. Timestamps
   can be shown in UTC (the default) or local time; the info popup (`i`) shows the
   time zone abbreviation in effect at that time (e.g. CST or CDT). The choice is

@@ -162,7 +162,10 @@ pub(crate) enum LoadPurpose {
     Refresh,
     /// Show what the operation left behind, keeping its outcome message.
     AfterOperation(Operation),
-    OpenContainer(Arc<dyn ObjectStore>),
+    OpenContainer {
+        object_store: Arc<dyn ObjectStore>,
+        container: String,
+    },
 }
 
 /// An operation on blobs whose outcome is reported as a message.
@@ -1427,7 +1430,7 @@ impl App {
                 let failure = match purpose {
                     LoadPurpose::Navigate(failure) => failure,
                     LoadPurpose::Refresh => "Refresh failed",
-                    LoadPurpose::OpenContainer(_) => "Failed to select container",
+                    LoadPurpose::OpenContainer { .. } => "Failed to select container",
                     // The operation's own failure is the more useful message.
                     LoadPurpose::AfterOperation(_) if self.error_message.is_some() => return,
                     LoadPurpose::AfterOperation(operation) => operation.refresh_failure(),
@@ -1452,7 +1455,10 @@ impl App {
                 self.error_message = None;
                 self.success_message = None;
             }
-            LoadPurpose::OpenContainer(object_store) => {
+            LoadPurpose::OpenContainer {
+                object_store,
+                container,
+            } => {
                 self.session = Session::Browsing(BrowsingState {
                     object_store,
                     directory,
@@ -1462,6 +1468,7 @@ impl App {
                 self.search = Search::Inactive;
                 self.error_message = None;
                 self.success_message = None;
+                self.mark_container_used(&container);
             }
         }
         self.preview_target = None;
@@ -2027,7 +2034,7 @@ impl App {
             .map(|c| c.name.clone());
         let favorites = &self.favorites;
         let account = &self.storage_account;
-        let key = |c: &ContainerInfo| (!favorites.contains(account, &c.name), c.name.clone());
+        let key = |c: &ContainerInfo| favorites.sort_key(account, &c.name);
         self.all_containers.sort_by_key(key);
         self.containers.sort_by_key(key);
         if let Search::Containers { all_containers, .. } = &mut self.search {
@@ -2052,6 +2059,27 @@ impl App {
             Ok(favorites) => {
                 self.favorites = favorites;
                 self.error_message = None;
+                self.sort_containers();
+            }
+            Err(error) => self.error_message = Some(format!("Cannot save favorites: {error}")),
+        }
+    }
+
+    /// Move an opened favorite to the top of the favorites.
+    fn mark_container_used(&mut self, container: &str) {
+        if !self.is_favorite(container) {
+            return;
+        }
+        let result = self
+            .favorites_path
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("Cannot determine user data directory"))
+            .and_then(|path| {
+                Favorites::mark_used(path, &self.storage_account, container, Timestamp::now())
+            });
+        match result {
+            Ok(favorites) => {
+                self.favorites = favorites;
                 self.sort_containers();
             }
             Err(error) => self.error_message = Some(format!("Cannot save favorites: {error}")),
@@ -2188,7 +2216,7 @@ impl App {
         match result {
             Ok(mut containers) => {
                 self.reload_favorites();
-                containers.sort_by_key(|c| (!self.is_favorite(&c.name), c.name.clone()));
+                containers.sort_by_key(|c| self.favorites.sort_key(&self.storage_account, &c.name));
                 // Always store the full list
                 self.all_containers.clone_from(&containers);
 
@@ -2347,14 +2375,18 @@ impl App {
             .with_container_name(&selected_container.name)
             .with_credentials(self.credentials.clone())
             .build()?;
-        let label = format!("Opening {}", selected_container.name);
-        self.open_container(Arc::new(azure_client), label);
+        let container = selected_container.name.clone();
+        self.open_container(Arc::new(azure_client), container);
         Ok(())
     }
 
     /// Browse `object_store` once its root listing succeeds.
-    fn open_container(&mut self, object_store: Arc<dyn ObjectStore>, label: String) {
-        let purpose = LoadPurpose::OpenContainer(object_store.clone());
+    fn open_container(&mut self, object_store: Arc<dyn ObjectStore>, container: String) {
+        let label = format!("Opening {container}");
+        let purpose = LoadPurpose::OpenContainer {
+            object_store: object_store.clone(),
+            container,
+        };
         self.start_load(object_store, String::new(), label, purpose);
     }
 
@@ -3610,6 +3642,34 @@ mod tests {
                 .contains("Cannot save favorites")
         );
         assert!(!app.is_favorite("reports"));
+    }
+
+    #[tokio::test]
+    async fn opening_a_favorite_moves_it_to_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app();
+        app.favorites_path = Some(dir.path().join("favorites.json"));
+        app.containers = ["alpha", "other", "zebra"]
+            .into_iter()
+            .map(|name| super::ContainerInfo {
+                name: name.to_owned(),
+            })
+            .collect();
+        app.all_containers = app.containers.clone();
+        for index in [0, 2] {
+            app.selected_container_index = index;
+            app.toggle_favorite();
+        }
+        assert_eq!(app.containers[0].name, "zebra");
+        app.open_container(
+            Arc::new(object_store::memory::InMemory::new()),
+            "alpha".to_owned(),
+        );
+        settle(&mut app).await;
+        assert!(app.error_message.is_none());
+        app.handle_key_event(KeyCode::Esc.into()).unwrap();
+        let names: Vec<_> = app.containers.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "zebra", "other"]);
     }
 
     /// Run in tmux to exercise rendering and input without Azure credentials.
